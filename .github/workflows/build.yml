@@ -27,7 +27,9 @@ env:
   # The command name and Go module the source builds (apps/cli/brand.go),
   # and the prefixes of the released files, which tell the command-line tool
   # from the apps. The command-line tool ships as one archive per platform,
-  # with the command, agent-crypto, spm, and their notices.
+  # with the command, mls-client, spm, and their notices. Its archives keep
+  # fixed names, which the install scripts and host updates download; the
+  # apps' installers carry the tag's version (eyvant-app-2.2.0-...).
   CMD: eyv
   CLI_FILES: eyvant-cli
   APP_FILES: eyvant-app
@@ -81,12 +83,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # agent-crypto for every platform the command-line tool ships for, each
-  # on a runner of its own system: Linux in Debian bookworm's container for
-  # its glibc (2.36), so the program runs on older distributions than the
-  # runner's; macOS for 11 and later; Windows with the C runtime linked in,
-  # so it needs no Visual C++ redistributable.
-  agent-crypto:
+  # mls-client (projects on MLS, docs/projects-on-mls.md) for every platform
+  # the command-line tool ships for, each on a runner of its own system: Linux
+  # in Debian bookworm's container for its glibc (2.36), so the program runs
+  # on older distributions than the runner's; macOS for 11 and later; Windows
+  # with the C runtime linked in, so it needs no Visual C++ redistributable.
+  sidecars:
     needs: tag
     strategy:
       matrix:
@@ -124,7 +126,8 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-          sparse-checkout: apps/agent-crypto
+          sparse-checkout: |
+            apps/mls-client
           path: src
       - name: Build
         env:
@@ -135,9 +138,9 @@ jobs:
           mkdir -p "$out"
           case $PLATFORM in
           linux-*)
-            docker run --rm -v "$PWD/src/apps/agent-crypto":/src -w /src rust:1.96-bookworm \
-              cargo build --release --locked
-            cp src/apps/agent-crypto/target/release/agent-crypto "$out/"
+            docker run --rm -v "$PWD/src/apps/mls-client":/src -w /src rust:1.96-bookworm \
+              cargo build --release --locked --bin mls-client
+            cp src/apps/mls-client/target/release/mls-client "$out/"
             ;;
           *)
             rustup toolchain install 1.96 --profile minimal --target "$TARGET"
@@ -147,13 +150,13 @@ jobs:
             darwin-*) export MACOSX_DEPLOYMENT_TARGET=11.0 ;;
             windows-*) export RUSTFLAGS="-C target-feature=+crt-static" ext=.exe ;;
             esac
-            (cd src/apps/agent-crypto && cargo build --release --locked --target "$TARGET")
-            cp "src/apps/agent-crypto/target/$TARGET/release/agent-crypto$ext" "$out/"
+            (cd src/apps/mls-client && cargo build --release --locked --bin mls-client --target "$TARGET")
+            cp "src/apps/mls-client/target/$TARGET/release/mls-client$ext" "$out/"
             ;;
           esac
       - uses: actions/upload-artifact@v4
         with:
-          name: build-agent-crypto-${{ matrix.platform }}
+          name: build-sidecars-${{ matrix.platform }}
           path: build/
           if-no-files-found: error
           retention-days: 1
@@ -211,7 +214,7 @@ jobs:
           export APP_BUILD_VERSION=$TAG
           python3 apps/mobile/tool/build.py android --build-name "$name"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp apps/mobile/build/dist/*-android-arm64-v8a.apk "$GITHUB_WORKSPACE/dist/$APP_FILES-android-arm64-v8a.apk"
+          cp apps/mobile/build/dist/*-android-arm64-v8a.apk "$GITHUB_WORKSPACE/dist/$APP_FILES-${TAG#v}-android-arm64-v8a.apk"
           rm -f "$key"
       # Signed only with this run's key until publish signs it: kept a day.
       - uses: actions/upload-artifact@v4
@@ -253,7 +256,7 @@ jobs:
           export APP_BUILD_VERSION=$TAG
           python apps/mobile/tool/build.py windows --build-name "$name"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp apps/mobile/build/dist/*-windows-x64-setup.exe "$GITHUB_WORKSPACE/dist/$APP_FILES-windows-x64-setup.exe"
+          cp apps/mobile/build/dist/*-windows-x64-setup.exe "$GITHUB_WORKSPACE/dist/$APP_FILES-${TAG#v}-windows-x64-setup.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
@@ -273,7 +276,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             apps/cli
-            apps/agent-crypto
+            apps/mls-client
             apps/mobile/native
             tool/release
           path: src
@@ -287,7 +290,7 @@ jobs:
         with:
           go-version-file: src/apps/cli/go.mod
           cache-dependency-path: src/apps/cli/go.sum
-      # The toolchain agent-crypto builds with, and the cargo-about version
+      # The toolchain mls-client builds with, and the cargo-about version
       # tool/release/notices/about.toml is written for: its release build,
       # checked against the checksum recorded here, rather than compiled from
       # source on every run.
@@ -310,7 +313,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           tool/release/spm.sh "$RUNNER_TEMP/spm"
           tool/release/notices.sh "$CMD" "$GITHUB_WORKSPACE/dist/THIRD_PARTY_NOTICES.txt" "$RUNNER_TEMP/spm"
-          unzip -p "$GITHUB_WORKSPACE/android/$APP_FILES-android-arm64-v8a.apk" assets/flutter_assets/NOTICES.Z |
+          unzip -p "$GITHUB_WORKSPACE/android/$APP_FILES-${TAG#v}-android-arm64-v8a.apk" assets/flutter_assets/NOTICES.Z |
             gunzip >"$RUNNER_TEMP/NOTICES"
           tool/release/app-notices.sh "$RUNNER_TEMP/NOTICES" "$GITHUB_WORKSPACE/dist/THIRD_PARTY_NOTICES-app.txt"
       - uses: actions/upload-artifact@v4
@@ -321,11 +324,12 @@ jobs:
           retention-days: 1
 
   # One archive of the command-line tool per platform: a directory named as
-  # the archive, holding the command, agent-crypto, the pinned spm (with its
-  # runtimes on macOS and Windows), and the notices that cover them all.
+  # the archive, holding the command, mls-client, the pinned
+  # spm (with its runtimes on macOS and Windows), and the notices that cover
+  # them all.
   # tar.gz keeps the programs executable; Windows gets a zip.
   package:
-    needs: [cli, agent-crypto, notices]
+    needs: [cli, sidecars, notices]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -354,9 +358,9 @@ jobs:
             name=$CLI_FILES-$os-$arch
             mkdir "pkg/$name"
             if [ "$os" = windows ]; then
-              install -m 644 "build/$os-$arch/$CMD.exe" "build/$os-$arch/agent-crypto.exe" "pkg/$name/"
+              install -m 644 "build/$os-$arch/$CMD.exe" "build/$os-$arch/mls-client.exe" "pkg/$name/"
             else
-              install -m 755 "build/$os-$arch/$CMD" "build/$os-$arch/agent-crypto" "pkg/$name/"
+              install -m 755 "build/$os-$arch/$CMD" "build/$os-$arch/mls-client" "pkg/$name/"
             fi
             install -m 755 "spm/$os-$arch"/* "pkg/$name/"
             install -m 644 notices/THIRD_PARTY_NOTICES.txt "pkg/$name/"
