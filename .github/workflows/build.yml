@@ -372,9 +372,13 @@ jobs:
   # spm (with its runtimes on macOS and Windows), and the notices that cover
   # them all.
   # tar.gz keeps the programs executable; Windows gets a zip.
+  # An implicit success() would skip this job, since notices waits for the
+  # skipped android job, so it names the jobs it needs.
   package:
     needs: [tag, cli, sidecars, notices]
-    if: needs.tag.outputs.kind == 'cli'
+    if: >-
+      ${{ !cancelled() && needs.tag.outputs.kind == 'cli' && needs.cli.result == 'success'
+      && needs.sidecars.result == 'success' && needs.notices.result == 'success' }}
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.tag.outputs.version }}
@@ -434,14 +438,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Waits for the jobs of either kind; those of the other kind are skipped.
+  # Waits for the jobs of either kind; those of the other kind are skipped,
+  # and it publishes only when every job of its own kind succeeded.
   publish:
     needs: [tag, package, android, windows, notices]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.notices.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && needs.notices.result == 'success'
+      && ((needs.tag.outputs.kind == 'cli' && needs.package.result == 'success')
+      || (needs.tag.outputs.kind == 'app' && needs.android.result == 'success' && needs.windows.result == 'success')) }}
     runs-on: ubuntu-24.04
     env:
       KIND: ${{ needs.tag.outputs.kind }}
       RELEASE: ${{ needs.tag.outputs.release }}
+      VERSION: ${{ needs.tag.outputs.version }}
     # The signing keys are secrets of this environment, which only
     # workflows on main can use.
     environment: release
@@ -514,6 +523,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           commit=$(git -C src rev-parse HEAD)
+          # A release missing its files must never be published, least of
+          # all as the latest, which the install scripts download.
+          if [ "$KIND" = cli ]; then
+            need="cli.json install.sh install.ps1 THIRD_PARTY_NOTICES.txt"
+            for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do need="$need $CLI_FILES-$target.tar.gz"; done
+            for target in windows-amd64 windows-arm64; do need="$need $CLI_FILES-$target.zip"; done
+          else
+            need="THIRD_PARTY_NOTICES-app.txt $APP_FILES-${VERSION#v}-android-arm64-v8a.apk $APP_FILES-${VERSION#v}-windows-x64-setup.exe"
+          fi
+          for file in $need; do
+            [ -f "dist/$file" ] || { echo "the release lacks $file"; exit 1; }
+          done
           # Only a command-line release becomes the latest, which the install
           # scripts download.
           latest=--latest=false
